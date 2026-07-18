@@ -9,6 +9,9 @@ const LAYERS_PER_BATCH = 8
 const FILE_LOAD_TIMEOUT_MS = 45_000
 const RECOVERY_BOOT_TIMEOUT_MS = 30_000
 const MAX_FILE_LOAD_ATTEMPTS = 2
+const SCRIPT_PROBE_TIMEOUT_MS = 8_000
+const PREPARE_QUEUE_NOTICE_MS = 8_000
+const PREPARE_START_TIMEOUT_MS = 45_000
 const PAGE_PARAMS = new URLSearchParams(window.location.search)
 const IS_E2E_TEST = import.meta.env.DEV && PAGE_PARAMS.get('e2e') === '1'
 const FORCE_FILE_RECOVERY_TEST = IS_E2E_TEST && PAGE_PARAMS.get('forceFileRecovery') === '1'
@@ -556,6 +559,7 @@ function handlePhotopeaMessage(event) {
   } else if (stage === 'PROCESSING') {
     processHasStarted = true
     clearScriptStartupTimeout()
+    if (warningText.value.startsWith('Photopea 仍在完成文档内部初始化')) warningText.value = ''
     phase.value = 'processing'
     statusText.value = detail || '正在处理图层...'
   } else if (stage === 'PROGRESS') {
@@ -832,21 +836,36 @@ function clearProcessingTimeout() {
 
 function armScriptStartupTimeout() {
   clearScriptStartupTimeout()
+
+  if (commandState.value === 'preparing-document') {
+    scriptStartupTimeoutId = window.setTimeout(() => {
+      scriptStartupTimeoutId = 0
+      if (!isProcessing.value || processHasStarted || commandState.value !== 'preparing-document') return
+
+      warningText.value = `Photopea 仍在完成文档内部初始化，准备命令已安全排队；最多再等待 ${(PREPARE_START_TIMEOUT_MS - PREPARE_QUEUE_NOTICE_MS) / 1000} 秒，不会重复执行缩放。`
+      scriptStartupTimeoutId = window.setTimeout(() => {
+        scriptStartupTimeoutId = 0
+        if (!isProcessing.value || processHasStarted || commandState.value !== 'preparing-document') return
+        restartPhotopeaEngineAfterError(`Photopea 在 ${PREPARE_START_TIMEOUT_MS / 1000} 秒内仍未启动文档准备命令，处理引擎已重建。请重新处理该文件。`)
+      }, PREPARE_START_TIMEOUT_MS - PREPARE_QUEUE_NOTICE_MS)
+    }, PREPARE_QUEUE_NOTICE_MS)
+    return
+  }
+
   scriptStartupTimeoutId = window.setTimeout(() => {
     scriptStartupTimeoutId = 0
     if (!isProcessing.value || processHasStarted) return
     const stalledState = commandState.value
-    if (stalledState !== 'probing-script' && stalledState !== 'preparing-document') return
+    if (stalledState !== 'probing-script') return
 
     if (scriptStartAttempts < 2) {
       warningText.value = '图层处理脚本首次启动未确认，正在自动重试。'
-      if (stalledState === 'probing-script') sendScriptProbeToPhotopea()
-      else sendPrepareScriptToPhotopea()
+      sendScriptProbeToPhotopea()
       return
     }
 
     restartPhotopeaEngineAfterError('Photopea 连续两次未确认脚本启动，处理引擎已重建。请重新处理该文件。')
-  }, 8000)
+  }, SCRIPT_PROBE_TIMEOUT_MS)
 }
 
 function clearScriptStartupTimeout() {
