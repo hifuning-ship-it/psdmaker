@@ -1,10 +1,17 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { PSD_PREPARE_SCRIPT, buildPsdFinalizeScript, buildPsdLayerScript } from './script.jsx'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { PSD_PREPARE_SCRIPT, buildPsdFinalizeScript, buildPsdLayerBatchScript } from './script.jsx'
+import { parseLayerDoneDetail } from './layer-progress.js'
 
 const PHOTOPEA_ORIGIN = 'https://www.photopea.com'
 const PHOTOPEA_SCRIPT_PROBE = 'app.echoToOE("PSD_EXPERT::SCRIPT_READY::ready");'
-const IS_E2E_TEST = import.meta.env.DEV && new URLSearchParams(window.location.search).get('e2e') === '1'
+const LAYERS_PER_BATCH = 8
+const FILE_LOAD_TIMEOUT_MS = 45_000
+const RECOVERY_BOOT_TIMEOUT_MS = 30_000
+const MAX_FILE_LOAD_ATTEMPTS = 2
+const PAGE_PARAMS = new URLSearchParams(window.location.search)
+const IS_E2E_TEST = import.meta.env.DEV && PAGE_PARAMS.get('e2e') === '1'
+const FORCE_FILE_RECOVERY_TEST = IS_E2E_TEST && PAGE_PARAMS.get('forceFileRecovery') === '1'
 const PHOTOPEA_URL = `${PHOTOPEA_ORIGIN}#${encodeURIComponent(JSON.stringify({
   environment: {
     theme: 2,
@@ -14,6 +21,7 @@ const PHOTOPEA_URL = `${PHOTOPEA_ORIGIN}#${encodeURIComponent(JSON.stringify({
 }))}`
 
 const photopeaFrame = ref(null)
+const photopeaFrameKey = ref(0)
 const fileInput = ref(null)
 const isDragging = ref(false)
 const isEngineReady = ref(false)
@@ -27,6 +35,7 @@ const warningText = ref('')
 const auditText = ref('')
 const errorText = ref('')
 const resultSize = ref(0)
+const previewSize = ref(0)
 const elapsedSeconds = ref(0)
 const outputDirectoryName = ref('')
 const liveProgress = ref(0)
@@ -46,8 +55,32 @@ let removedRootCount = 0
 let processedTextCount = 0
 let rasterizedLayerCount = 0
 let mergedGroupCount = 0
+let mergedAdjustmentCount = 0
+let removedAdjustmentCount = 0
+let fileReadStartedAt = 0
+let fileReadElapsedMs = 0
+let fileLoadStartedAt = 0
+let fileLoadElapsedMs = 0
+let fileLoadAttempts = 0
+let isRecoveringFileLoad = false
+let isRestartingEngine = false
+let engineRestartTask = null
+let forcedRecoveryTimeoutId = 0
+let prepareStartedAt = 0
+let prepareElapsedMs = 0
+let layerProcessingStartedAt = 0
+let layerProcessingElapsedMs = 0
+let previewExportStartedAt = 0
+let previewExportElapsedMs = 0
+let psdExportStartedAt = 0
+let psdExportElapsedMs = 0
 let processHasStarted = false
 let lastEngineActivity = 0
+let currentExportKind = ''
+let exportedPreviewBuffer = null
+let exportedPsdBuffer = null
+let templateAnalysisTask = null
+const downloadNameCounts = new Map()
 
 const phaseProgress = computed(() => phase.value === 'processing' && liveProgress.value
   ? liveProgress.value
@@ -65,6 +98,10 @@ const phaseProgress = computed(() => phase.value === 'processing' && liveProgres
 
 const formattedFileSize = computed(() => formatBytes(selectedFile.value?.size || 0))
 const formattedResultSize = computed(() => formatBytes(resultSize.value))
+const formattedPreviewSize = computed(() => formatBytes(previewSize.value))
+const formattedOutputSize = computed(() => previewSize.value
+  ? `${formattedResultSize.value} + ${formattedPreviewSize.value}`
+  : formattedResultSize.value)
 const formattedElapsed = computed(() => {
   if (!elapsedSeconds.value) return '—'
   return elapsedSeconds.value < 60
@@ -81,6 +118,56 @@ function formatBytes(bytes) {
   const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
   const value = bytes / (1024 ** index)
   return `${value.toFixed(index === 0 ? 0 : value >= 10 ? 1 : 2)} ${units[index]}`
+}
+
+function cleanFileSegment(value) {
+  return String(value || '')
+    .trim()
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '')
+    .replace(/\s+/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+}
+
+function limitKeywordPrefix(parts, maxLength = 40) {
+  const result = []
+  let used = 0
+  for (const part of parts.map(cleanFileSegment).filter(Boolean)) {
+    const remaining = maxLength - used - (result.length ? 1 : 0)
+    if (remaining <= 0) break
+    result.push(part.slice(0, remaining))
+    used += Math.min(part.length, remaining) + (result.length > 1 ? 1 : 0)
+  }
+  return result.join('-')
+}
+
+function buildOutputBaseName(originalName, metadata) {
+  const originalBaseName = cleanFileSegment(String(originalName || '模板').replace(/\.psd$/i, '')) || '模板'
+  const keywordPrefix = metadata?.confidence >= 0.55
+    ? limitKeywordPrefix([metadata.designStyle, metadata.applicationScene, metadata.headlineText])
+    : ''
+  return `${keywordPrefix ? `${keywordPrefix}-` : ''}${originalBaseName}_平面模板`
+}
+
+async function analyzeTemplatePreview(buffer, originalName) {
+  const controller = new AbortController()
+  const timeoutId = window.setTimeout(() => controller.abort(), 4_000)
+  try {
+    const response = await fetch('/api/analyze-template', {
+      method: 'POST',
+      headers: {
+        'content-type': 'image/jpeg',
+        'x-psd-file-name': encodeURIComponent(originalName),
+      },
+      body: buffer,
+      signal: controller.signal,
+    })
+    const payload = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(payload.error || `智能识别请求失败（HTTP ${response.status}）`)
+    return payload
+  } finally {
+    window.clearTimeout(timeoutId)
+  }
 }
 
 async function chooseOutputDirectory() {
@@ -153,13 +240,13 @@ function prepareFile(file) {
     setError('请选择扩展名为 .psd 的文件。')
     return
   }
-
   resetRunState()
   selectedFile.value = file
   isProcessing.value = true
   phase.value = 'reading'
   statusText.value = '正在读取本地文件...'
   startedAt = Date.now()
+  fileReadStartedAt = performance.now()
   timerId = window.setInterval(() => {
     elapsedSeconds.value = Math.max(1, Math.floor((Date.now() - startedAt) / 1000))
   }, 1000)
@@ -167,6 +254,7 @@ function prepareFile(file) {
   // 按需求使用 FileReader 读取为 ArrayBuffer，再交给 Photopea iframe。
   const reader = new FileReader()
   reader.onload = () => {
+    fileReadElapsedMs = Math.round(performance.now() - fileReadStartedAt)
     if (!(reader.result instanceof ArrayBuffer)) {
       setError('浏览器未能读取该 PSD，请重新选择文件。')
       return
@@ -191,12 +279,69 @@ function sendFileToPhotopea() {
 
   phase.value = 'loading'
   commandState.value = 'loading-file'
+  fileLoadAttempts += 1
+  fileLoadStartedAt = performance.now()
   statusText.value = '正在解析图层树...'
   pendingBuffer.value = null
 
   // 指定目标域名并转移二进制所有权，避免大 PSD 在内存中额外复制一份。
   targetWindow.postMessage(buffer, PHOTOPEA_ORIGIN, [buffer])
+  if (FORCE_FILE_RECOVERY_TEST && fileLoadAttempts === 1) {
+    forcedRecoveryTimeoutId = window.setTimeout(() => {
+      forcedRecoveryTimeoutId = 0
+      if (isProcessing.value && commandState.value === 'loading-file') recoverFileLoad()
+    }, 500)
+  }
   armProcessingTimeout()
+}
+
+async function restartPhotopeaEngine() {
+  if (engineRestartTask) return engineRestartTask
+
+  engineRestartTask = (async () => {
+    isRestartingEngine = true
+    isEngineReady.value = false
+    commandState.value = 'boot'
+    photopeaFrameKey.value += 1
+    await nextTick()
+    if (!photopeaFrame.value?.contentWindow) throw new Error('无法创建新的处理引擎窗口')
+    lastEngineActivity = Date.now()
+  })()
+
+  try {
+    await engineRestartTask
+  } finally {
+    engineRestartTask = null
+    isRestartingEngine = false
+  }
+}
+
+function restartPhotopeaEngineAfterError(message) {
+  setError(message)
+  restartPhotopeaEngine().catch((error) => {
+    errorText.value = `${message}；引擎重建失败：${error?.message || error}`
+  })
+}
+
+async function recoverFileLoad() {
+  if (isRecoveringFileLoad || !isProcessing.value || !selectedFile.value) return
+  isRecoveringFileLoad = true
+  lastEngineActivity = Date.now()
+  warningText.value = `PSD 首次解析超过 ${FILE_LOAD_TIMEOUT_MS / 1000} 秒，正在重启引擎并自动重传原文件...`
+
+  try {
+    const buffer = await selectedFile.value.arrayBuffer()
+    if (!isProcessing.value) return
+    pendingBuffer.value = buffer
+    processHasStarted = false
+    clearScriptStartDelay()
+    clearScriptStartupTimeout()
+    await restartPhotopeaEngine()
+  } catch (error) {
+    setError(`PSD 自动重传失败：${error?.message || error}`)
+  } finally {
+    isRecoveringFileLoad = false
+  }
 }
 
 function sendScriptProbeToPhotopea() {
@@ -237,6 +382,10 @@ function sendProcessingScriptToPhotopea() {
   }
 
   commandState.value = 'processing-script'
+  previewExportStartedAt = 0
+  previewExportElapsedMs = 0
+  psdExportStartedAt = 0
+  psdExportElapsedMs = 0
   statusText.value = '正在完成图层校验并导出...'
   targetWindow.postMessage(buildPsdFinalizeScript({
     totalLayers: plannedLayerCount,
@@ -246,6 +395,8 @@ function sendProcessingScriptToPhotopea() {
     textCount: processedTextCount,
     rasterizedCount: rasterizedLayerCount,
     groupCount: mergedGroupCount,
+    adjustmentMerged: mergedAdjustmentCount,
+    adjustmentRemoved: removedAdjustmentCount,
   }), '*')
 }
 
@@ -270,6 +421,7 @@ function sendPrepareScriptToPhotopea() {
 
   commandState.value = 'preparing-document'
   scriptStartAttempts += 1
+  prepareStartedAt = performance.now()
   statusText.value = '正在读取文档结构并调整画布...'
   targetWindow.postMessage(PSD_PREPARE_SCRIPT, '*')
   armScriptStartupTimeout()
@@ -277,6 +429,9 @@ function sendPrepareScriptToPhotopea() {
 
 function sendNextLayerToPhotopea() {
   if (nextLayerIndex < 0) {
+    if (layerProcessingStartedAt) {
+      layerProcessingElapsedMs = Math.round(performance.now() - layerProcessingStartedAt)
+    }
     sendProcessingScriptToPhotopea()
     return
   }
@@ -287,18 +442,20 @@ function sendNextLayerToPhotopea() {
     return
   }
 
-  commandState.value = 'processing-layer'
+  commandState.value = 'processing-batch'
   const completedLayers = plannedLayerCount - nextLayerIndex
+  const batchSize = Math.min(LAYERS_PER_BATCH, nextLayerIndex + 1)
   statusText.value = `正在处理顶层图层 ${completedLayers}/${plannedLayerCount}...`
-  targetWindow.postMessage(buildPsdLayerScript(nextLayerIndex, completedLayers, plannedLayerCount), '*')
+  targetWindow.postMessage(buildPsdLayerBatchScript(nextLayerIndex, batchSize, plannedLayerCount), '*')
 }
 
 function handlePhotopeaMessage(event) {
   // 同时验证窗口引用和来源，忽略页面中其他脚本发来的消息。
+  if (isRestartingEngine) return
   if (event.source !== photopeaFrame.value?.contentWindow || event.origin !== PHOTOPEA_ORIGIN) return
 
   if (event.data instanceof ArrayBuffer) {
-    handleExportedPsd(event.data)
+    handleExportedBinary(event.data)
     return
   }
 
@@ -311,13 +468,16 @@ function handlePhotopeaMessage(event) {
       isEngineReady.value = true
       if (pendingBuffer.value) sendFileToPhotopea()
     } else if (commandState.value === 'loading-file') {
+      fileLoadElapsedMs = Math.round(performance.now() - fileLoadStartedAt)
+      if (fileLoadAttempts > 1) {
+        warningText.value = 'PSD 首次解析无响应，已通过全新处理引擎自动恢复。'
+      }
       queueScriptForPhotopea()
     } else if (commandState.value === 'probe-acknowledged') {
       queueProcessingScriptForPhotopea()
     } else if (commandState.value === 'prepare-acknowledged') {
       sendNextLayerToPhotopea()
-    } else if (commandState.value === 'layer-acknowledged') {
-      nextLayerIndex -= 1
+    } else if (commandState.value === 'batch-acknowledged') {
       sendNextLayerToPhotopea()
     } else if (commandState.value === 'processing-script') {
       // 裸 done 可能是启动或上一条命令的延迟消息。
@@ -359,31 +519,38 @@ function handlePhotopeaMessage(event) {
     plannedLayerCount = layerCount
     plannedTargetHeight = Math.round(targetHeight)
     plannedHasBackground = backgroundText === '1'
+    prepareElapsedMs = Math.round(performance.now() - prepareStartedAt)
     nextLayerIndex = layerCount - 1
+    layerProcessingStartedAt = performance.now()
+    layerProcessingElapsedMs = 0
     commandState.value = 'prepare-acknowledged'
     statusText.value = `文档准备完成，共 ${layerCount} 个顶层图层`
   } else if (stage === 'LAYER_DONE') {
-    if (commandState.value !== 'processing-layer') return
-    const layerParts = detail.split('|')
-    const currentText = layerParts.shift()
-    const totalText = layerParts.shift()
-    const removedText = layerParts.pop()
-    const groupsText = layerParts.pop()
-    const rasterizedText = layerParts.pop()
-    const textText = layerParts.pop()
-    const current = Number(currentText)
-    const total = Number(totalText)
-    if (!Number.isFinite(current) || !Number.isFinite(total) || total <= 0) {
-      setError(`Photopea 返回了无效的图层进度：${detail}`)
+    if (commandState.value !== 'processing-batch') return
+    let progress
+    try {
+      progress = parseLayerDoneDetail(detail)
+    } catch (error) {
+      setError(error?.message || 'Photopea 返回了无效的图层进度。')
       return
     }
-    processedTextCount += Number(textText) || 0
-    rasterizedLayerCount += Number(rasterizedText) || 0
-    mergedGroupCount += Number(groupsText) || 0
-    removedRootCount += Number(removedText) || 0
-    liveProgress.value = Math.min(82, 35 + Math.round((current / total) * 47))
-    statusText.value = `正在处理顶层图层 ${current}/${total}：${layerParts.join('|')}`
-    commandState.value = 'layer-acknowledged'
+    processedTextCount += progress.texts
+    rasterizedLayerCount += progress.rasterized
+    mergedGroupCount += progress.groups
+    mergedAdjustmentCount += progress.adjustmentMerged
+    removedAdjustmentCount += progress.adjustmentRemoved
+    removedRootCount += progress.removedRoots
+    liveProgress.value = Math.min(82, 35 + Math.round((progress.current / progress.total) * 47))
+    statusText.value = `正在处理顶层图层 ${progress.current}/${progress.total}：${progress.layerName}`
+  } else if (stage === 'BATCH_DONE') {
+    if (commandState.value !== 'processing-batch') return
+    const nextIndex = Number(detail)
+    if (!Number.isInteger(nextIndex) || nextIndex < -1 || nextIndex >= nextLayerIndex) {
+      setError(`Photopea returned an invalid batch cursor: ${detail}`)
+      return
+    }
+    nextLayerIndex = nextIndex
+    commandState.value = 'batch-acknowledged'
   } else if (stage === 'FILE_ERROR') {
     setError(detail || 'Photopea 无法打开该 PSD 文件。')
   } else if (stage === 'PROCESSING') {
@@ -406,32 +573,49 @@ function handlePhotopeaMessage(event) {
   } else if (stage === 'EXPORTING') {
     phase.value = 'exporting'
     statusText.value = detail || '正在封装无损 PSD...'
+  } else if (stage === 'EXPORTING_PREVIEW') {
+    phase.value = 'exporting'
+    currentExportKind = 'preview'
+    previewExportStartedAt = performance.now()
+    statusText.value = detail || '正在生成模板截图...'
+  } else if (stage === 'EXPORTING_PSD') {
+    phase.value = 'exporting'
+    currentExportKind = 'psd'
+    psdExportStartedAt = performance.now()
+    statusText.value = detail || '正在封装无损 PSD...'
   } else if (stage === 'WARN') {
     warningText.value = detail
   } else if (stage === 'AUDIT') {
-    auditText.value = detail
+    auditText.value = `${detail},readMs=${fileReadElapsedMs},loadMs=${fileLoadElapsedMs},prepareMs=${prepareElapsedMs},layerMs=${layerProcessingElapsedMs},loadAttempts=${fileLoadAttempts}`
   } else if (stage === 'ERROR') {
-    setError(detail || 'Photopea 脚本执行失败。')
+    if (detail.startsWith('Visible ungrouped adjustment layer')) {
+      const layerName = detail.split(':').slice(1).join(':').trim()
+      setError(`发现可见但未剪贴的全局调整图层${layerName ? `“${layerName}”` : ''}。为避免改变画面或破坏素材分层，本次已安全停止。`)
+    } else if (detail.includes('adjustment layer')) {
+      setError(`调整图层无法安全固化：${detail}`)
+    } else {
+      setError(detail || 'Photopea 脚本执行失败。')
+    }
   }
 }
 
-function downloadPsd(buffer, copyName) {
-  const blob = new Blob([buffer], { type: 'image/vnd.adobe.photoshop' })
+function downloadFile(buffer, fileName, mimeType) {
+  const blob = new Blob([buffer], { type: mimeType })
   const objectUrl = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = objectUrl
-  link.download = copyName
+  link.download = fileName
   document.body.appendChild(link)
   link.click()
   link.remove()
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 2000)
 }
 
-async function savePsdCopy(buffer, copyName) {
+async function saveBinaryCopy(buffer, fileName, mimeType, testEndpoint) {
   if (IS_E2E_TEST) {
-    const response = await fetch('/__psd_test/output', {
+    const response = await fetch(testEndpoint, {
       method: 'POST',
-      headers: { 'content-type': 'application/octet-stream' },
+      headers: { 'content-type': mimeType },
       body: buffer,
     })
     if (!response.ok) throw new Error(await response.text() || '测试输出写入失败')
@@ -446,7 +630,7 @@ async function savePsdCopy(buffer, copyName) {
   }
   if (permission !== 'granted') throw new Error('输出文件夹写入权限已失效')
 
-  const outputHandle = await outputDirectoryHandle.getFileHandle(copyName, { create: true })
+  const outputHandle = await outputDirectoryHandle.getFileHandle(fileName, { create: true })
   const writable = await outputHandle.createWritable()
   try {
     await writable.write(buffer)
@@ -458,29 +642,141 @@ async function savePsdCopy(buffer, copyName) {
   return true
 }
 
-async function handleExportedPsd(buffer) {
-  if (!isProcessing.value || commandState.value !== 'processing-script') return
+function savePsdCopy(buffer, copyName) {
+  return saveBinaryCopy(buffer, copyName, 'image/vnd.adobe.photoshop', '/__psd_test/output')
+}
+
+function savePreviewCopy(buffer, copyName) {
+  return saveBinaryCopy(buffer, copyName, 'image/jpeg', '/__psd_test/preview')
+}
+
+async function outputFileExists(fileName) {
+  if (!outputDirectoryHandle) return false
+
+  try {
+    await outputDirectoryHandle.getFileHandle(fileName, { create: false })
+    return true
+  } catch (error) {
+    if (error?.name === 'NotFoundError') return false
+    throw error
+  }
+}
+
+async function buildUniqueOutputNames(baseName) {
+  if (IS_E2E_TEST) {
+    return {
+      psdName: `${baseName}.psd`,
+      previewName: `${baseName}.jpg`,
+    }
+  }
+
+  if (!outputDirectoryHandle) {
+    const nextCount = (downloadNameCounts.get(baseName) || 0) + 1
+    downloadNameCounts.set(baseName, nextCount)
+    const suffix = nextCount === 1 ? '' : `-${nextCount}`
+    return {
+      psdName: `${baseName}${suffix}.psd`,
+      previewName: `${baseName}${suffix}.jpg`,
+    }
+  }
+
+  let index = 1
+  while (index < 1000) {
+    const suffix = index === 1 ? '' : `-${index}`
+    const psdName = `${baseName}${suffix}.psd`
+    const previewName = `${baseName}${suffix}.jpg`
+    const psdExists = await outputFileExists(psdName)
+    const previewExists = await outputFileExists(previewName)
+    if (!psdExists && !previewExists) return { psdName, previewName }
+    index += 1
+  }
+
+  throw new Error('输出文件夹中同名文件过多，请更换原始文件名或清理输出目录')
+}
+
+function handleExportedBinary(buffer) {
+  if (!isProcessing.value || (commandState.value !== 'processing-script' && commandState.value !== 'saving-file')) return
+
+  if (currentExportKind === 'preview' || (!exportedPreviewBuffer && currentExportKind !== 'psd')) {
+    exportedPreviewBuffer = buffer
+    previewSize.value = buffer.byteLength
+    previewExportElapsedMs = previewExportStartedAt ? Math.round(performance.now() - previewExportStartedAt) : 0
+    auditText.value = `${auditText.value}${auditText.value ? ' | ' : ''}preview=${formatBytes(buffer.byteLength)},previewMs=${previewExportElapsedMs}`
+    if (!IS_E2E_TEST) {
+      const originalName = selectedFile.value?.name || 'document.psd'
+      const analysisStartedAt = performance.now()
+      templateAnalysisTask = analyzeTemplatePreview(buffer, originalName)
+        .then((metadata) => ({ metadata, error: null, elapsedMs: Math.round(performance.now() - analysisStartedAt) }))
+        .catch((error) => ({ metadata: null, error, elapsedMs: Math.round(performance.now() - analysisStartedAt) }))
+    }
+    return
+  }
+
+  if (currentExportKind === 'psd' || !exportedPsdBuffer) {
+    exportedPsdBuffer = buffer
+    resultSize.value = buffer.byteLength
+    psdExportElapsedMs = psdExportStartedAt ? Math.round(performance.now() - psdExportStartedAt) : 0
+    auditText.value = `${auditText.value}${auditText.value ? ' | ' : ''}psdMs=${psdExportElapsedMs}`
+    finalizeExportedFiles()
+  }
+}
+
+async function finalizeExportedFiles() {
+  if (!isProcessing.value || commandState.value === 'saving-file' || !exportedPsdBuffer) return
 
   commandState.value = 'saving-file'
-  resultSize.value = buffer.byteLength
   const originalName = selectedFile.value?.name || 'document.psd'
-  const copyName = originalName.replace(/\.psd$/i, '') + '_已处理.psd'
+  const psdBuffer = exportedPsdBuffer
+  const previewBuffer = exportedPreviewBuffer
+  let recognizedMetadata = null
+  let savedPsdToDirectory = false
+  let psdName = `${buildOutputBaseName(originalName)}.psd`
+  let previewName = `${buildOutputBaseName(originalName)}.jpg`
 
   try {
     phase.value = 'exporting'
-    statusText.value = '正在将副本写入输出文件夹...'
-    const savedToOriginalDirectory = await savePsdCopy(buffer, copyName)
+    if (templateAnalysisTask) {
+      statusText.value = '正在识别设计风格、应用场景和核心文案...'
+      const analysis = await templateAnalysisTask
+      recognizedMetadata = analysis.metadata
+      auditText.value = `${auditText.value}${auditText.value ? ' | ' : ''}aiMs=${analysis.elapsedMs}`
+      if (analysis.error) {
+        warningText.value = `智能识别不可用，已使用原文件名：${analysis.error?.message || analysis.error}`
+      } else if (recognizedMetadata?.confidence < 0.55) {
+        warningText.value = '智能识别置信度较低，已使用原文件名。'
+      } else {
+        auditText.value = `${auditText.value}${auditText.value ? ' | ' : ''}ai=${Math.round(recognizedMetadata.confidence * 100)}%`
+      }
+    }
+    const baseName = buildOutputBaseName(originalName, recognizedMetadata)
+    psdName = `${baseName}.psd`
+    previewName = `${baseName}.jpg`
+    statusText.value = '正在将 PSD 和截图写入输出文件夹...'
+    const uniqueNames = await buildUniqueOutputNames(baseName)
+    psdName = uniqueNames.psdName
+    previewName = uniqueNames.previewName
+    const savedToOriginalDirectory = await savePsdCopy(psdBuffer, psdName)
     if (savedToOriginalDirectory) {
-      statusText.value = `处理完成，已保存为 ${copyName}`
+      savedPsdToDirectory = true
+      if (previewBuffer) await savePreviewCopy(previewBuffer, previewName)
+      statusText.value = previewBuffer
+        ? `处理完成，已保存为 ${psdName} 和 ${previewName}`
+        : `处理完成，已保存为 ${psdName}`
     } else {
-      downloadPsd(buffer, copyName)
-      warningText.value = '当前浏览器未授权输出文件夹，副本已改为下载。'
-      statusText.value = '处理完成，文件已开始下载'
+      if (previewBuffer) downloadFile(previewBuffer, previewName, 'image/jpeg')
+      downloadFile(psdBuffer, psdName, 'image/vnd.adobe.photoshop')
+      warningText.value = '当前浏览器未授权输出文件夹，副本和截图已改为下载。'
+      statusText.value = previewBuffer ? '处理完成，PSD 和截图已开始下载' : '处理完成，PSD 已开始下载'
     }
   } catch (error) {
-    downloadPsd(buffer, copyName)
-    warningText.value = `写入输出文件夹失败，已改为下载：${error?.message || error}`
-    statusText.value = '处理完成，文件已开始下载'
+    if (previewBuffer) downloadFile(previewBuffer, previewName, 'image/jpeg')
+    if (!savedPsdToDirectory) downloadFile(psdBuffer, psdName, 'image/vnd.adobe.photoshop')
+    warningText.value = savedPsdToDirectory
+      ? `PSD 已保存，截图写入失败，已改为下载：${error?.message || error}`
+      : `写入输出文件夹失败，已改为下载：${error?.message || error}`
+    statusText.value = savedPsdToDirectory
+      ? '处理完成，PSD 已保存，截图已开始下载'
+      : (previewBuffer ? '处理完成，PSD 和截图已开始下载' : '处理完成，PSD 已开始下载')
   }
 
   phase.value = 'success'
@@ -492,11 +788,8 @@ async function handleExportedPsd(buffer) {
   // Photopea 在脚本内关闭临时文档会终止当前命令；导出完成后重载 iframe，
   // 一次性释放逐层处理产生的临时文档，并为下一份文件恢复干净引擎。
   window.setTimeout(() => {
-    const frame = photopeaFrame.value
-    if (!frame || isProcessing.value) return
-    isEngineReady.value = false
-    commandState.value = 'boot'
-    frame.src = PHOTOPEA_URL
+    if (isProcessing.value) return
+    restartPhotopeaEngine().catch(() => {})
   }, 0)
 }
 
@@ -506,15 +799,28 @@ function armProcessingTimeout() {
   processingTimeoutId = window.setInterval(() => {
     if (!isProcessing.value) return
     const silentFor = Date.now() - lastEngineActivity
+    if (commandState.value === 'boot' && pendingBuffer.value instanceof ArrayBuffer &&
+      fileLoadAttempts > 0 && silentFor > RECOVERY_BOOT_TIMEOUT_MS) {
+      restartPhotopeaEngineAfterError(`PSD 自动恢复后，处理引擎在 ${RECOVERY_BOOT_TIMEOUT_MS / 1000} 秒内未能重新启动。请检查网络后重试。`)
+      return
+    }
+    if (commandState.value === 'loading-file' && silentFor > FILE_LOAD_TIMEOUT_MS) {
+      if (fileLoadAttempts < MAX_FILE_LOAD_ATTEMPTS) {
+        recoverFileLoad()
+      } else {
+        restartPhotopeaEngineAfterError(`PSD 连续 ${MAX_FILE_LOAD_ATTEMPTS} 次解析超过 ${FILE_LOAD_TIMEOUT_MS / 1000} 秒，处理引擎已重建。请检查文件是否损坏或重新处理。`)
+      }
+      return
+    }
     const hardTimeout = processHasStarted ? 2 * 60 * 1000 : 5 * 60 * 1000
     if (silentFor > 30 * 1000 && silentFor <= hardTimeout) {
-      warningText.value = processHasStarted
-        ? '当前图层处理时间较长，程序仍在运行；连续 2 分钟无响应将自动恢复。'
-        : '图像引擎正在执行同步图层运算，期间可能暂不回传进度；最长等待 5 分钟。'
+      warningText.value = commandState.value === 'loading-file'
+        ? `PSD 正在解析；若持续无响应，将在 ${Math.max(1, Math.ceil((FILE_LOAD_TIMEOUT_MS - silentFor) / 1000))} 秒内自动更换引擎并重传一次。`
+        : processHasStarted
+          ? '当前图层处理时间较长，程序仍在运行；连续 2 分钟无响应将自动恢复。'
+          : '图像引擎正在执行同步图层运算，期间可能暂不回传进度；最长等待 5 分钟。'
     } else if (silentFor > hardTimeout) {
-      const frame = photopeaFrame.value
-      if (frame) frame.src = PHOTOPEA_URL
-      setError('图像引擎超过安全时限仍未返回结果，已自动重启。请重新处理该文件。')
+      restartPhotopeaEngineAfterError('图像引擎超过安全时限仍未返回结果，已自动重建。请重新处理该文件。')
     }
   }, 5000)
 }
@@ -539,9 +845,7 @@ function armScriptStartupTimeout() {
       return
     }
 
-    const frame = photopeaFrame.value
-    if (frame) frame.src = PHOTOPEA_URL
-    setError('Photopea 连续两次未确认脚本启动，处理引擎已重启。请重新处理该文件。')
+    restartPhotopeaEngineAfterError('Photopea 连续两次未确认脚本启动，处理引擎已重建。请重新处理该文件。')
   }, 8000)
 }
 
@@ -553,6 +857,11 @@ function clearScriptStartupTimeout() {
 function clearScriptStartDelay() {
   if (scriptStartDelayId) window.clearTimeout(scriptStartDelayId)
   scriptStartDelayId = 0
+}
+
+function clearForcedRecoveryTimeout() {
+  if (forcedRecoveryTimeoutId) window.clearTimeout(forcedRecoveryTimeoutId)
+  forcedRecoveryTimeoutId = 0
 }
 
 function stopTimer() {
@@ -568,6 +877,7 @@ function resetRunState() {
   warningText.value = ''
   auditText.value = ''
   resultSize.value = 0
+  previewSize.value = 0
   elapsedSeconds.value = 0
   liveProgress.value = 0
   pendingBuffer.value = null
@@ -581,7 +891,28 @@ function resetRunState() {
   processedTextCount = 0
   rasterizedLayerCount = 0
   mergedGroupCount = 0
+  mergedAdjustmentCount = 0
+  removedAdjustmentCount = 0
+  fileReadStartedAt = 0
+  fileReadElapsedMs = 0
+  fileLoadStartedAt = 0
+  fileLoadElapsedMs = 0
+  fileLoadAttempts = 0
+  isRecoveringFileLoad = false
+  clearForcedRecoveryTimeout()
+  prepareStartedAt = 0
+  prepareElapsedMs = 0
+  layerProcessingStartedAt = 0
+  layerProcessingElapsedMs = 0
+  previewExportStartedAt = 0
+  previewExportElapsedMs = 0
+  psdExportStartedAt = 0
+  psdExportElapsedMs = 0
   processHasStarted = false
+  currentExportKind = ''
+  exportedPreviewBuffer = null
+  exportedPsdBuffer = null
+  templateAnalysisTask = null
   clearScriptStartDelay()
   clearScriptStartupTimeout()
 }
@@ -602,7 +933,28 @@ function setError(message) {
   processedTextCount = 0
   rasterizedLayerCount = 0
   mergedGroupCount = 0
+  mergedAdjustmentCount = 0
+  removedAdjustmentCount = 0
+  fileReadStartedAt = 0
+  fileReadElapsedMs = 0
+  fileLoadStartedAt = 0
+  fileLoadElapsedMs = 0
+  fileLoadAttempts = 0
+  isRecoveringFileLoad = false
+  clearForcedRecoveryTimeout()
+  prepareStartedAt = 0
+  prepareElapsedMs = 0
+  layerProcessingStartedAt = 0
+  layerProcessingElapsedMs = 0
+  previewExportStartedAt = 0
+  previewExportElapsedMs = 0
+  psdExportStartedAt = 0
+  psdExportElapsedMs = 0
   processHasStarted = false
+  currentExportKind = ''
+  exportedPreviewBuffer = null
+  exportedPsdBuffer = null
+  templateAnalysisTask = null
   clearScriptStartDelay()
   clearScriptStartupTimeout()
   stopTimer()
@@ -632,6 +984,7 @@ onBeforeUnmount(() => {
   clearProcessingTimeout()
   clearScriptStartDelay()
   clearScriptStartupTimeout()
+  clearForcedRecoveryTimeout()
 })
 </script>
 
@@ -780,8 +1133,8 @@ onBeforeUnmount(() => {
               <p class="mt-1 text-[11px] text-black/45">原始文件</p>
             </div>
             <div>
-              <p class="text-2xl font-semibold tracking-tight">{{ formattedResultSize }}</p>
-              <p class="mt-1 text-[11px] text-black/45">导出文件</p>
+              <p class="text-2xl font-semibold tracking-tight">{{ formattedOutputSize }}</p>
+              <p class="mt-1 text-[11px] text-black/45">PSD + 截图</p>
             </div>
             <div>
               <p class="text-2xl font-semibold tracking-tight">{{ formattedElapsed }}</p>
@@ -809,10 +1162,11 @@ onBeforeUnmount(() => {
 
     <!-- 保持 Photopea 在视口内拥有真实渲染尺寸，避免 Chromium 暂停离屏 iframe 的脚本调度。 -->
     <iframe
+      :key="photopeaFrameKey"
       ref="photopeaFrame"
       :src="PHOTOPEA_URL"
       title="Photopea PSD 处理引擎"
-      class="pointer-events-none fixed inset-0 -z-10 h-screen w-screen border-0 opacity-[0.01]"
+      class="pointer-events-none fixed inset-0 z-[60] h-screen w-screen border-0 opacity-[0.001]"
       aria-hidden="true"
     />
   </main>
